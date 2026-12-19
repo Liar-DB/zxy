@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZXY</title>
+<style>
+  :root { --warm-a: 255, 176, 96; --warm-b: 255, 128, 70; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #0a0604;
+    -webkit-user-select: none; user-select: none;
+    touch-action: none; overscroll-behavior: none; -webkit-tap-highlight-color: transparent;
+  }
+  #stage { position: fixed; inset: 0; overflow: hidden; background: #0a0604; }
+  .layer {
+    position: absolute; inset: 0; opacity: 0;
+    transition: opacity 2.2s cubic-bezier(0.4, 0, 0.2, 1);
+    will-change: opacity; pointer-events: none;
+  }
+  .layer.is-active { opacity: 1; }
+  .layer .mover { position: absolute; inset: -4%; will-change: transform; }
+  .layer img { width: 100%; height: 100%; object-fit: cover; display: block; -webkit-user-drag: none; }
+  #glow {
+    position: fixed; inset: -10%; pointer-events: none;
+    mix-blend-mode: screen; will-change: transform, opacity;
+  }
+  .glow-core {
+    position: absolute; inset: 0;
+    background:
+      radial-gradient(closest-side at 74% 30%, rgba(var(--warm-a), 0.42), rgba(var(--warm-b), 0.14) 46%, rgba(var(--warm-b), 0) 72%),
+      radial-gradient(closest-side at 18% 82%, rgba(var(--warm-b), 0.26), rgba(var(--warm-b), 0.06) 48%, rgba(var(--warm-b), 0) 70%),
+      radial-gradient(closest-side at 52% 58%, rgba(255, 220, 170, 0.10), rgba(255, 220, 170, 0) 60%);
+  }
+  #dust {
+    position: fixed; inset: -4%; width: 108%; height: 108%;
+    pointer-events: none; will-change: transform;
+  }
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at center, rgba(0,0,0,0) 52%, rgba(0,0,0,0.42) 100%);
+  }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <div class="layer"><div class="mover"><img src="zxy1.jpg" alt=""></div></div>
+    <div class="layer"><div class="mover"><img src="zxy2.jpg" alt=""></div></div>
+    <div class="layer"><div class="mover"><img src="zxy3.jpg" alt=""></div></div>
+  </div>
+  <div id="glow"><div class="glow-core"></div></div>
+  <canvas id="dust"></canvas>
+  <div id="vignette"></div>
+<script>
+(function () {
+  'use strict';
+
+  var cfg = { interval: 10, fade: 2.2, parallax: 1, dust: 1, glow: 1 };
+  var stage = document.getElementById('stage');
+  var glow = document.getElementById('glow');
+  var dustCanvas = document.getElementById('dust');
+  var layers = Array.prototype.slice.call(document.querySelectorAll('.layer'));
+  var movers = layers.map(function (l) { return l.querySelector('.mover'); });
+  var N = layers.length;
+  var current = 0;
+  var enterT = [];
+  var kbT = [];
+  for (var i0 = 0; i0 < N; i0++) { enterT.push(i0 === 0 ? 0 : 1); kbT.push(0); }
+
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function easeOutCubic(t) { t = 1 - t; return 1 - t * t * t; }
+
+  function setLayer(idx) {
+    for (var i = 0; i < N; i++) layers[i].classList.toggle('is-active', i === idx);
+  }
+  setLayer(0);
+
+  function next() {
+    var nxt = (current + 1) % N;
+    enterT[nxt] = 0;
+    kbT[nxt] = 0;
+    setLayer(nxt);
+    current = nxt;
+  }
+
+  var lastSwitch = performance.now();
+  var switchMs = cfg.interval * 1000;
+
+  var tgtX = 0, tgtY = 0, curX = 0, curY = 0, mouseActive = false;
+  window.addEventListener('mousemove', function (e) {
+    var w = window.innerWidth || 1, h = window.innerHeight || 1;
+    tgtX = (e.clientX / w) * 2 - 1;
+    tgtY = (e.clientY / h) * 2 - 1;
+    mouseActive = true;
+  }, { passive: true });
+  window.addEventListener('mouseleave', function () { mouseActive = false; }, { passive: true });
+  window.addEventListener('touchstart', function () {
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      DeviceOrientationEvent.requestPermission().catch(function () {});
+    }
+  }, { once: true, passive: true });
+  window.addEventListener('touchmove', function (e) {
+    var t = e.touches && e.touches[0];
+    if (!t) return;
+    var w = window.innerWidth || 1, h = window.innerHeight || 1;
+    tgtX = (t.clientX / w) * 2 - 1;
+    tgtY = (t.clientY / h) * 2 - 1;
+    mouseActive = true;
+  }, { passive: true });
+  window.addEventListener('touchend', function () { mouseActive = false; }, { passive: true });
+  window.addEventListener('deviceorientation', function (e) {
+    if (e.gamma == null && e.beta == null) return;
+    tgtX = Math.max(-1, Math.min(1, (e.gamma || 0) / 30));
+    tgtY = Math.max(-1, Math.min(1, ((e.beta || 0) - 45) / 30));
+    mouseActive = true;
+  }, { passive: true });
+
+  var ctx = dustCanvas.getContext('2d');
+  var DPR = Math.min(window.devicePixelRatio || 1, 2);
+  var W = 1, H = 1;
+  var particles = [];
+
+  function makeSprite(rgb) {
+    var s = 64;
+    var c = document.createElement('canvas');
+    c.width = c.height = s;
+    var g = c.getContext('2d');
+    var grd = g.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+    grd.addColorStop(0, 'rgba(' + rgb + ',1)');
+    grd.addColorStop(0.35, 'rgba(' + rgb + ',0.55)');
+    grd.addColorStop(1, 'rgba(' + rgb + ',0)');
+    g.fillStyle = grd;
+    g.fillRect(0, 0, s, s);
+    return c;
+  }
+  var spriteWarm = makeSprite('255, 220, 164');
+  var spriteRose = makeSprite('255, 172, 132');
+
+  function spawnParticle(initial) {
+    var depth = Math.random();
+    var r = lerp(1.2, 5.2, depth * depth);
+    return {
+      x: Math.random() * W,
+      y: initial ? Math.random() * H : H + r + Math.random() * 40,
+      r: r,
+      depth: depth,
+      vx: lerp(-0.06, 0.06, Math.random()),
+      vy: lerp(-0.10, -0.02, Math.random()) * lerp(0.5, 1.6, depth),
+      sway: 0.3 + Math.random() * 0.9,
+      swaySpeed: 0.0005 + Math.random() * 0.0010,
+      twinkleSpeed: 0.0008 + Math.random() * 0.0018,
+      phase: Math.random() * Math.PI * 2,
+      alpha: lerp(0.16, 0.72, depth),
+      rose: Math.random() < 0.25
+    };
+  }
+
+  function buildDust() {
+    var count = Math.round(clamp((window.innerWidth * window.innerHeight) / 16000, 36, 140) * cfg.dust);
+    if (count < 0) count = 0;
+    particles = [];
+    for (var i = 0; i < count; i++) particles.push(spawnParticle(true));
+  }
+
+  function resize() {
+    var vw = window.innerWidth || 1, vh = window.innerHeight || 1;
+    W = vw * 1.08; H = vh * 1.08;
+    dustCanvas.width = Math.max(1, Math.round(W * DPR));
+    dustCanvas.height = Math.max(1, Math.round(H * DPR));
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    buildDust();
+  }
+  window.addEventListener('resize', resize, { passive: true });
+  resize();
+
+  function drawDust(t, dt, px, py) {
+    ctx.clearRect(0, 0, W, H);
+    var k = dt / 16.6667;
+    var sp = 16;
+    for (var i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      p.x += p.vx * k;
+      p.y += p.vy * k;
+      if (p.y < -24) { p.y = H + 24; p.x = Math.random() * W; }
+      if (p.x < -24) p.x = W + 24;
+      if (p.x > W + 24) p.x = -24;
+      var swayX = Math.sin(t * p.swaySpeed + p.phase) * p.sway;
+      var drawX = p.x + swayX + px * sp * (0.25 + p.depth);
+      var drawY = p.y + py * sp * 0.75 * (0.25 + p.depth);
+      var tw = 0.55 + 0.45 * Math.sin(t * p.twinkleSpeed + p.phase * 2.0);
+      var a = p.alpha * tw;
+      if (a <= 0.01) continue;
+      var sprite = p.rose ? spriteRose : spriteWarm;
+      var sz = p.r * 6;
+      ctx.globalAlpha = a;
+      ctx.drawImage(sprite, drawX - sz * 0.5, drawY - sz * 0.5, sz, sz);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  var prevT = performance.now();
+  var startT = prevT;
+
+  function frame(now) {
+    var dt = Math.min(now - prevT, 80);
+    prevT = now;
+    var t = now - startT;
+
+    if (now - lastSwitch >= switchMs) { lastSwitch = now; next(); }
+
+    for (var i = 0; i < N; i++) {
+      if (enterT[i] < 1) enterT[i] = clamp(enterT[i] + dt / (cfg.fade * 1000), 0, 1);
+      kbT[i] += dt;
+    }
+
+    var idleX = Math.sin(t * 0.00016) * 0.28;
+    var idleY = Math.cos(t * 0.00013) * 0.22;
+    var ax = mouseActive ? tgtX : idleX;
+    var ay = mouseActive ? tgtY : idleY;
+    ax = ax * 0.85 + idleX * 0.15;
+    ay = ay * 0.85 + idleY * 0.15;
+    curX = lerp(curX, ax, 0.06);
+    curY = lerp(curY, ay, 0.06);
+
+    var strength = cfg.parallax;
+    var photoX = -curX * 9 * strength;
+    var photoY = -curY * 7 * strength;
+    var cycleMs = Math.max(cfg.interval, 3) * 1000;
+
+    for (var j = 0; j < N; j++) {
+      var e = easeOutCubic(enterT[j]);
+      var isActive = (j === current);
+      var prog = clamp(kbT[j] / cycleMs, 0, 1);
+      var kbScale = isActive ? (1.045 + 0.085 * prog) : 1.045;
+      var inScale = 1 + 0.10 * (1 - e);
+      var pan = Math.sin(kbT[j] * 0.00006 + j * 1.7) * 0.9;
+      var tx = photoX + (1 - e) * 14;
+      var ty = photoY + (1 - e) * 8;
+      movers[j].style.transform = 'translate3d(' + (tx + pan).toFixed(2) + 'px,' + ty.toFixed(2) + 'px,0) scale(' + (kbScale * inScale).toFixed(4) + ')';
+    }
+
+    var breathe = 0.86 + 0.14 * Math.sin(t * 0.0006);
+    glow.style.opacity = clamp(breathe * cfg.glow, 0, 2).toFixed(3);
+    glow.style.transform = 'translate3d(' + (curX * -6 * strength).toFixed(2) + 'px,' + (curY * -4 * strength).toFixed(2) + 'px,0)';
+    dustCanvas.style.transform = 'translate3d(' + (curX * -14 * strength).toFixed(2) + 'px,' + (curY * -10 * strength).toFixed(2) + 'px,0)';
+    drawDust(t, dt, curX, curY);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  window.wallpaperPropertyListener = {
+    applyUserProperties: function (props) {
+      try {
+        if (props.interval && props.interval.value != null) {
+          cfg.interval = clamp(Number(props.interval.value) || 10, 3, 60);
+          switchMs = cfg.interval * 1000;
+        }
+        if (props.parallax && props.parallax.value != null) cfg.parallax = clamp(Number(props.parallax.value), 0, 2.5);
+        if (props.dust && props.dust.value != null) { cfg.dust = clamp(Number(props.dust.value), 0, 2.5); buildDust(); }
+        if (props.glow && props.glow.value != null) cfg.glow = clamp(Number(props.glow.value), 0, 2);
+        if (props.schemecolor && props.schemecolor.value) {
+          var parts = String(props.schemecolor.value).trim().split(/\s+/).map(Number);
+          if (parts.length >= 3 && isFinite(parts[0])) {
+            var wa = [Math.round(parts[0] * 255), Math.round(parts[1] * 255), Math.round(parts[2] * 255)];
+            var wb = [Math.max(0, wa[0] - 24), Math.round(wa[1] * 0.72), Math.round(wa[2] * 0.72)];
+            document.documentElement.style.setProperty('--warm-a', wa.join(', '));
+            document.documentElement.style.setProperty('--warm-b', wb.join(', '));
+          }
+        }
+      } catch (err) {}
+    }
+  };
+})();
+</script>
+</body>
+</html>
